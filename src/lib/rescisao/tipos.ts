@@ -43,6 +43,8 @@ export interface Estabilidade {
   tipo: TipoEstabilidade;
   /** Último dia da garantia (AAAA-MM-DD). */
   ate: string;
+  /** Texto que explica a origem da garantia. */
+  descricao?: string;
 }
 
 export type RegimeEmpresa = "lucro_presumido_real" | "simples_anexo_iv" | "simples_demais" | "domestico";
@@ -95,6 +97,19 @@ export interface EntradaRescisao {
   /** Mês da data-base da categoria (1 a 12). */
   mesDataBase?: number;
   estabilidades?: Estabilidade[];
+  /** Perfil de convenção coletiva (ver convencoes.ts). */
+  convencaoId?: string;
+  /** Data em que o empregado terá direito à aposentadoria (para a garantia pré-aposentadoria). */
+  dataAposentadoriaPrevista?: string;
+  /** Empregado que trabalhou sem carteira assinada antes do registro. */
+  semRegistro?: {
+    /** Primeiro dia de trabalho real (AAAA-MM-DD), antes da data de admissão registrada. */
+    dataInicioReal: string;
+    /** O 13º dos anos sem registro já foi pago por fora. */
+    decimoTerceiroPago?: boolean;
+  };
+  /** Porte da empresa, para a multa por falta de registro (art. 47 da CLT). */
+  porteEmpresa?: "me_epp" | "demais";
 
   seguro?: {
     /** 1ª, 2ª ou 3ª+ solicitação. */
@@ -155,12 +170,21 @@ export interface ResultadoRescisao {
     total: number;
     motivo?: string;
   };
+  semRegistro?: {
+    meses: number;
+    fgtsAtrasado: number;
+    inssAtrasado: number;
+    multaAdministrativa: number;
+  };
+  convencao?: { id: string; nome: string; fonte: string };
   custoEmpresa: {
     verbas: number;
     fgts: number;
     multaFgts: number;
     inssPatronal: number;
     indenizacaoEstabilidade: number;
+    /** FGTS e INSS em atraso do período sem registro (sem juros e multa). */
+    passivoSemRegistro: number;
     total: number;
   };
   prazoPagamento: string;

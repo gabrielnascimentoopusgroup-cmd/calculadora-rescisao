@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import { calcularRescisao, compararModalidades } from "@/lib/rescisao/calcular";
 import { addDias, iso, parse } from "@/lib/rescisao/datas";
 import { ANO_TABELAS } from "@/lib/rescisao/tabelas2026";
+import { CONVENCOES, buscarConvencao, salarioProfessor } from "@/lib/rescisao/convencoes";
 import {
   MODALIDADES,
   type Aviso,
@@ -92,6 +93,16 @@ const inicial: Form = {
   regime: "lucro_presumido_real",
   rat: "2",
   terceiros: "5,8",
+  convencaoId: "",
+  salarioAula: "",
+  aulasSemanais: "",
+  adicionalPesquisa: "nao",
+  adicionalPedagogico: "nao",
+  dataAposentadoria: "",
+  semRegistro: "nao",
+  dataInicioReal: "",
+  decimoPagoSemRegistro: "nao",
+  porteEmpresa: "me_epp",
 };
 
 function montarEntrada(f: Form, estabilidades: Estabilidade[]): EntradaRescisao {
@@ -126,6 +137,13 @@ function montarEntrada(f: Form, estabilidades: Estabilidade[]): EntradaRescisao 
     estabilidades,
     seguro: { solicitacao: num(f.solicitacao), mediaUltimos3: opt(f.media3), mesesTrabalhados36: opt(f.meses36) },
     empresa: { regime: f.regime as RegimeEmpresa, ratFap: num(f.rat) / 100, terceiros: num(f.terceiros) / 100 },
+    convencaoId: f.convencaoId || undefined,
+    dataAposentadoriaPrevista: f.dataAposentadoria || undefined,
+    semRegistro:
+      f.semRegistro === "sim" && f.dataInicioReal
+        ? { dataInicioReal: f.dataInicioReal, decimoTerceiroPago: f.decimoPagoSemRegistro === "sim" }
+        : undefined,
+    porteEmpresa: f.porteEmpresa as "me_epp" | "demais",
   };
 }
 
@@ -217,6 +235,44 @@ export default function Calculadora() {
                 </>
               )}
             </div>
+          </section>
+
+          <SecaoConvencao f={f} setF={setF} set={set} />
+
+          <section className="cartao grid grid-cols-2 gap-3">
+            <h2 className="col-span-2 font-semibold">Trabalhou sem registro?</h2>
+            <label className="campo">
+              <span>Houve período sem carteira?</span>
+              <select value={f.semRegistro} onChange={set("semRegistro")}>
+                <option value="nao">Não</option>
+                <option value="sim">Sim</option>
+              </select>
+            </label>
+            {f.semRegistro === "sim" && (
+              <>
+                <label className="campo">
+                  <span>Início real do trabalho</span>
+                  <input type="date" value={f.dataInicioReal} onChange={set("dataInicioReal")} />
+                </label>
+                <label className="campo">
+                  <span>13º desse período foi pago?</span>
+                  <select value={f.decimoPagoSemRegistro} onChange={set("decimoPagoSemRegistro")}>
+                    <option value="nao">Não</option>
+                    <option value="sim">Sim, por fora</option>
+                  </select>
+                </label>
+                <label className="campo">
+                  <span>Porte da empresa</span>
+                  <select value={f.porteEmpresa} onChange={set("porteEmpresa")}>
+                    <option value="me_epp">ME ou EPP</option>
+                    <option value="demais">Demais</option>
+                  </select>
+                </label>
+                <p className="col-span-2 text-xs text-slate-500">
+                  Em &quot;Admissão&quot;, informe a data em que a carteira foi assinada. Se nunca foi, use o dia seguinte ao último dia trabalhado sem registro.
+                </p>
+              </>
+            )}
           </section>
 
           <section className="cartao grid grid-cols-2 gap-3">
@@ -339,6 +395,14 @@ export default function Calculadora() {
           {resultado && entrada && (
             <>
               <Resumo r={resultado} />
+              {resultado.convencao && (
+                <p className="no-print text-sm text-slate-600">
+                  Convenção aplicada: <strong>{resultado.convencao.nome}</strong>.{" "}
+                  <a className="underline" href={resultado.convencao.fonte} target="_blank" rel="noreferrer">
+                    Ver texto
+                  </a>
+                </p>
+              )}
               <Alertas r={resultado} />
               <nav className="no-print flex flex-wrap gap-2">
                 {(
@@ -516,6 +580,12 @@ function Custo({ r }: { r: ResultadoRescisao }) {
     ["FGTS da rescisão", c.fgts],
     ["Multa do FGTS", c.multaFgts],
     ["INSS patronal sobre verbas salariais", c.inssPatronal],
+    ...(r.semRegistro
+      ? ([
+          ["FGTS em atraso do período sem registro", r.semRegistro.fgtsAtrasado],
+          ["INSS em atraso do período sem registro (sem juros e multa)", r.semRegistro.inssAtrasado],
+        ] as [string, number][])
+      : []),
   ];
   return (
     <section className="cartao">
@@ -534,6 +604,11 @@ function Custo({ r }: { r: ResultadoRescisao }) {
           </tr>
         </tbody>
       </table>
+      {r.semRegistro && (
+        <p className="mt-3 rounded-lg bg-red-50 px-4 py-2 text-sm text-red-800">
+          Falta de registro: multa administrativa de {brl(r.semRegistro.multaAdministrativa)} por empregado (art. 47 da CLT), além de juros e multa sobre FGTS e INSS em atraso.
+        </p>
+      )}
       {c.indenizacaoEstabilidade > 0 && (
         <p className="mt-3 rounded-lg bg-red-50 px-4 py-2 text-sm text-red-800">
           Risco adicional por estabilidade: {brl(c.indenizacaoEstabilidade)} se houver condenação ou acordo judicial.
@@ -571,6 +646,78 @@ function Checklist({ r }: { r: ResultadoRescisao }) {
           </li>
         ))}
       </ol>
+    </section>
+  );
+}
+
+function SecaoConvencao({
+  f,
+  setF,
+  set,
+}: {
+  f: Form;
+  setF: React.Dispatch<React.SetStateAction<Form>>;
+  set: (k: string) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => void;
+}) {
+  const cct = buscarConvencao(f.convencaoId);
+  const ehProfessor = !!cct?.pisoHoraAula;
+  const aplicarSalarioAula = () => {
+    const adic = (f.adicionalPesquisa === "sim" ? 0.05 : 0) + (f.adicionalPedagogico === "sim" ? 0.035 : 0);
+    const v = salarioProfessor(num(f.salarioAula), num(f.aulasSemanais), adic);
+    setF((s) => ({ ...s, salarioBase: String(v).replace(".", ",") }));
+  };
+  return (
+    <section className="cartao grid grid-cols-2 gap-3">
+      <h2 className="col-span-2 font-semibold">Convenção coletiva</h2>
+      <label className="campo col-span-2">
+        <span>Categoria / convenção</span>
+        <select value={f.convencaoId} onChange={set("convencaoId")}>
+          <option value="">Nenhuma (só CLT)</option>
+          {CONVENCOES.map((c) => (
+            <option key={c.id} value={c.id}>{c.nome}</option>
+          ))}
+        </select>
+      </label>
+      {cct && <p className="col-span-2 text-xs text-slate-500">{cct.partes}. Data-base em {String(cct.mesDataBase).padStart(2, "0")}/{"01"}.</p>}
+      {ehProfessor && (
+        <>
+          <label className="campo">
+            <span>Salário-aula (R$)</span>
+            <input inputMode="decimal" value={f.salarioAula} onChange={set("salarioAula")} placeholder={`piso ${cct!.pisoHoraAula![0].valor.toFixed(2).replace(".", ",")}`} />
+          </label>
+          <label className="campo">
+            <span>Aulas por semana</span>
+            <input inputMode="numeric" value={f.aulasSemanais} onChange={set("aulasSemanais")} />
+          </label>
+          <label className="campo">
+            <span>Adicional 5% (pesquisa)</span>
+            <select value={f.adicionalPesquisa} onChange={set("adicionalPesquisa")}>
+              <option value="nao">Não</option>
+              <option value="sim">Sim</option>
+            </select>
+          </label>
+          <label className="campo">
+            <span>Adicional 3,5% (pedagógico)</span>
+            <select value={f.adicionalPedagogico} onChange={set("adicionalPedagogico")}>
+              <option value="nao">Não</option>
+              <option value="sim">Sim</option>
+            </select>
+          </label>
+          <button
+            type="button"
+            onClick={aplicarSalarioAula}
+            className="col-span-2 rounded-md border border-slate-900 px-3 py-2 text-sm font-medium hover:bg-slate-100"
+          >
+            Calcular salário mensal (5,25 × aulas × salário-aula) e usar como salário base
+          </button>
+        </>
+      )}
+      {cct?.preAposentadoria && (
+        <label className="campo col-span-2">
+          <span>Data em que terá direito à aposentadoria (se souber)</span>
+          <input type="date" value={f.dataAposentadoria} onChange={set("dataAposentadoria")} />
+        </label>
+      )}
     </section>
   );
 }

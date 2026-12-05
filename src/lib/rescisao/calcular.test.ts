@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { calcularRescisao, compararModalidades } from "./calcular";
 import { avos13NoAno, avosPorPeriodo, parse } from "./datas";
 import type { EntradaRescisao } from "./tipos";
-import { calcularInss, calcularIrrf, reducaoLei15270, valorParcelaSeguro } from "./tributos";
+import { calcularInss, calcularIrrf, r2, reducaoLei15270, valorParcelaSeguro } from "./tributos";
 
 const valor = (r: ReturnType<typeof calcularRescisao>, codigo: string) =>
   r.verbas.find((v) => v.codigo === codigo)?.valor ?? 0;
@@ -209,5 +209,68 @@ describe("comparação", () => {
   it("acordo custa menos para a empresa que a dispensa", () => {
     const [sjc, acordo] = compararModalidades(base, ["sem_justa_causa", "acordo"]);
     expect(acordo.custoEmpresa).toBeLessThan(sjc.custoEmpresa);
+  });
+});
+
+describe("convenção: professores de escolas particulares de PE", () => {
+  const prof: EntradaRescisao = { ...base, convencaoId: "pe-professores-2026", saldoFgtsRescisorio: 5000 };
+  it("indenização de 50% por mês restante do semestre e garantia geral de abril a junho", () => {
+    const r = calcularRescisao({ ...prof, dataAdmissao: "2024-02-01", dataAfastamento: "2027-03-01" });
+    expect(r.dataProjetada).toBe("2027-04-09");
+    expect(valor(r, "CCT1")).toBe(4500);
+    expect(r.alertas.some((a) => a.nivel === "critico" && a.mensagem.includes("Cláusula 35"))).toBe(true);
+  });
+  it("sem indenização quando o aviso vence no recesso", () => {
+    const r = calcularRescisao({ ...prof, dataAdmissao: "2025-01-10", dataAfastamento: "2026-12-15" });
+    expect(r.dataProjetada).toBe("2027-01-17");
+    expect(valor(r, "CCT1")).toBe(0);
+  });
+  it("aviso trabalhado: pagamento até o 1º dia útil seguinte", () => {
+    const r = calcularRescisao({ ...prof, aviso: "trabalhado", dataAdmissao: "2025-01-10", dataAfastamento: "2027-03-05" });
+    expect(r.prazoPagamento).toBe("2027-03-08");
+  });
+});
+
+describe("convenção: auxiliares de administração escolar de PE", () => {
+  const aux: EntradaRescisao = { ...base, convencaoId: "pe-auxiliares-2026", salarioBase: 1621 };
+  it("alerta de salário abaixo do piso", () => {
+    const r = calcularRescisao(aux);
+    expect(r.alertas.some((a) => a.mensagem.includes("abaixo do piso"))).toBe(true);
+  });
+  it("abono de 3 pisos ao aposentado que pede demissão", () => {
+    const r = calcularRescisao({ ...aux, salarioBase: 2000, modalidade: "aposentadoria_pedido", aviso: "trabalhado" });
+    expect(valor(r, "CCT2")).toBe(5082.48);
+  });
+  it("garantia pré-aposentadoria nos 18 meses anteriores", () => {
+    const r = calcularRescisao({
+      ...aux,
+      salarioBase: 2000,
+      dataAdmissao: "2018-01-01",
+      dataAfastamento: "2026-10-01",
+      dataAposentadoriaPrevista: "2027-06-01",
+    });
+    expect(r.alertas.some((a) => a.nivel === "critico" && a.mensagem.includes("pré-aposentadoria"))).toBe(true);
+  });
+});
+
+describe("trabalho sem registro", () => {
+  const r = calcularRescisao({
+    ...base,
+    dataAdmissao: "2025-03-01",
+    dataAfastamento: "2026-11-20",
+    semRegistro: { dataInicioReal: "2024-03-01" },
+  });
+  it("conta o tempo real para o aviso", () => {
+    expect(r.diasAviso).toBe(36);
+  });
+  it("cobra 13º dos anos sem registro", () => {
+    expect(valor(r, "13A-2024")).toBe(2500);
+    expect(valor(r, "13A-2025")).toBe(500);
+  });
+  it("calcula FGTS em atraso e soma na base da multa", () => {
+    expect(r.semRegistro?.meses).toBe(12);
+    expect(r.semRegistro?.fgtsAtrasado).toBe(3120);
+    expect(r.fgts.baseMulta).toBe(r2(10000 + r.fgts.depositoRescisao + 3120));
+    expect(r.alertas.some((a) => a.nivel === "critico")).toBe(true);
   });
 });

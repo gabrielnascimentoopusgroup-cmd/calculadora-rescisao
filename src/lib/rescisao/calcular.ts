@@ -1,6 +1,7 @@
 import {
   addAnos,
   addDias,
+  addMeses,
   anosCompletos,
   avos13NoAno,
   avosPorPeriodo,
@@ -10,8 +11,9 @@ import {
   parse,
   ultimoDiaMes,
 } from "./datas";
+import { buscarConvencao } from "./convencoes";
 import { SALARIO_FAMILIA, SALARIO_MINIMO } from "./tabelas2026";
-import type { Alerta, EntradaRescisao, Modalidade, ResultadoRescisao, Verba } from "./tipos";
+import type { Alerta, EntradaRescisao, Estabilidade, Modalidade, ResultadoRescisao, Verba } from "./tipos";
 import { calcularInss, calcularIrrf, parcelasSeguro, r2, valorParcelaSeguro } from "./tributos";
 
 const brl = (v: number) => v.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
@@ -83,7 +85,13 @@ export function calcularRescisao(e: EntradaRescisao): ResultadoRescisao {
   if (e.clausulaAssecuratoria && modalidade === "antecipacao_empregado") modalidade = "pedido_demissao";
   const R = regras(modalidade);
 
-  const adm = parse(e.dataAdmissao);
+  const admRegistro = parse(e.dataAdmissao);
+  // Com trabalho sem registro, o contrato começa no primeiro dia real de trabalho.
+  const inicioReal = e.semRegistro?.dataInicioReal ? parse(e.semRegistro.dataInicioReal) : undefined;
+  if (inicioReal && inicioReal >= admRegistro)
+    throw new Error("O início real do trabalho deve ser anterior à data de registro.");
+  const adm = inicioReal ?? admRegistro;
+  const cct = buscarConvencao(e.convencaoId);
   const afast = parse(e.dataAfastamento);
   if (afast < adm) throw new Error("A data de afastamento é anterior à admissão.");
 
@@ -275,9 +283,10 @@ export function calcularRescisao(e: EntradaRescisao): ResultadoRescisao {
   }
 
   // ---------- Indenização da data-base (Lei 7.238/1984, art. 9º) ----------
-  if (R.dataBase && e.mesDataBase && e.mesDataBase >= 1 && e.mesDataBase <= 12) {
+  const mesDataBase = e.mesDataBase ?? cct?.mesDataBase;
+  if (R.dataBase && mesDataBase && mesDataBase >= 1 && mesDataBase <= 12) {
     for (const ano of [projetada.getUTCFullYear(), projetada.getUTCFullYear() + 1]) {
-      const db = new Date(Date.UTC(ano, e.mesDataBase - 1, 1));
+      const db = new Date(Date.UTC(ano, mesDataBase - 1, 1));
       const inicioJanela = addDias(db, -30);
       if (projetada >= inicioJanela && projetada < db) {
         add({
@@ -298,6 +307,88 @@ export function calcularRescisao(e: EntradaRescisao): ResultadoRescisao {
         break;
       }
     }
+  }
+
+  // ---------- Convenção coletiva ----------
+  const estabilidadesCct: Estabilidade[] = [];
+  if (cct) {
+    if (cct.pisoMensal && rem < cct.pisoMensal)
+      alertas.push({ nivel: "atencao", mensagem: `Remuneração abaixo do piso da convenção (${brl(cct.pisoMensal)}). As verbas devem usar o piso, e a diferença salarial do período pode ser cobrada.` });
+    const fimAviso = e.aviso === "trabalhado" ? afast : projetada;
+    for (const g of cct.estabilidadesGerais ?? []) {
+      const ini = parse(g.periodo.inicio);
+      const fim = parse(g.periodo.fim);
+      if (afast <= fim && fimAviso >= ini) estabilidadesCct.push({ tipo: "outra", ate: g.periodo.fim, descricao: `garantia geral da convenção, ${g.clausula}` });
+    }
+    if (cct.preAposentadoria && e.dataAposentadoriaPrevista) {
+      const apos = parse(e.dataAposentadoriaPrevista);
+      const inicioGarantia = addMeses(apos, -cct.preAposentadoria.mesesAntes);
+      const anosCasa = anosCompletos(adm, afast);
+      if (afast < apos && fimAviso >= inicioGarantia && anosCasa >= cct.preAposentadoria.anosMinimosNaEmpresa)
+        estabilidadesCct.push({ tipo: "pre_aposentadoria", ate: e.dataAposentadoriaPrevista, descricao: `pré-aposentadoria, ${cct.preAposentadoria.clausula}` });
+    }
+    const ind = cct.indenizacaoSemestre;
+    if (ind && modalidade === "sem_justa_causa") {
+      const isento = ind.isentoSeAvisoVenceAte && fimAviso <= parse(ind.isentoSeAvisoVenceAte);
+      const sem = ind.semestres.find((x) => fimAviso >= parse(x.inicio) && fimAviso <= parse(x.fim));
+      if (sem && !isento) {
+        const meses = avosPorPeriodo(addDias(fimAviso, 1), parse(sem.fim));
+        add({
+          codigo: "CCT1",
+          descricao: `Indenização da convenção: dispensa no semestre letivo (${ind.clausula})`,
+          referencia: `${meses} mês(es)`,
+          valor: rem * ind.fracaoPorMes * meses,
+          grupo: "provento",
+          memoria: `${brl(rem)} × ${Math.round(ind.fracaoPorMes * 100)}% × ${meses} meses que faltavam no semestre (até ${sem.fim})`,
+        });
+      } else if (!sem) {
+        const anoTem = ind.semestres.some((x) => x.inicio.slice(0, 4) === iso(fimAviso).slice(0, 4));
+        if (!anoTem)
+          alertas.push({ nivel: "atencao", mensagem: `A convenção cadastrada só traz o calendário letivo de ${ind.semestres[0].inicio.slice(0, 4)}. Confira na convenção vigente se a dispensa cai dentro do semestre letivo (${ind.clausula}).` });
+      }
+    }
+    if (cct.abonoAposentadoPedido && modalidade === "aposentadoria_pedido" && cct.pisoMensal) {
+      add({
+        codigo: "CCT2",
+        descricao: `Abono ao aposentado que pede demissão (${cct.abonoAposentadoPedido.clausula})`,
+        referencia: `${cct.abonoAposentadoPedido.pisos} pisos`,
+        valor: cct.pisoMensal * cct.abonoAposentadoPedido.pisos,
+        grupo: "provento",
+        memoria: `${cct.abonoAposentadoPedido.pisos} × piso de ${brl(cct.pisoMensal)}; depende de o pedido ser aceito pela escola`,
+      });
+    }
+    const hoje = afast;
+    if (hoje < parse(cct.vigencia.inicio) || hoje > parse(cct.vigencia.fim))
+      alertas.push({ nivel: "atencao", mensagem: `A data de afastamento está fora da vigência da convenção cadastrada (${cct.vigencia.inicio} a ${cct.vigencia.fim}). Confira a convenção do período.` });
+    for (const o of cct.observacoes) alertas.push({ nivel: "info", mensagem: `Convenção: ${o}` });
+  }
+
+  // ---------- Período sem registro ----------
+  let mesesSemRegistro = 0;
+  let decimoAnterior = 0;
+  if (inicioReal) {
+    const fimSemRegistro = addDias(admRegistro, -1);
+    mesesSemRegistro = avosPorPeriodo(inicioReal, fimSemRegistro);
+    if (!e.semRegistro?.decimoTerceiroPago) {
+      for (let ano = inicioReal.getUTCFullYear(); ano < afast.getUTCFullYear(); ano++) {
+        const avos = avos13NoAno(ano, inicioReal, fimSemRegistro);
+        if (avos === 0) continue;
+        const v = r2((rem / 12) * avos);
+        decimoAnterior += v;
+        add({
+          codigo: `13A-${ano}`,
+          descricao: `13º salário de ${ano} não pago (período sem registro)`,
+          referencia: `${avos}/12`,
+          valor: v,
+          grupo: "provento",
+          memoria: `${brl(rem)} ÷ 12 × ${avos} avos de ${ano}, pela remuneração atual. INSS e IR desta competência são recolhidos à parte.`,
+        });
+      }
+    }
+    alertas.push({
+      nivel: "critico",
+      mensagem: `Período sem registro de ${iso(inicioReal)} a ${iso(fimSemRegistro)} (${mesesSemRegistro} meses). O tempo conta para aviso, férias e 13º. A empresa deve registrar a data real no eSocial, depositar o FGTS e recolher o INSS em atraso, com juros e multa. Multa administrativa: art. 47 da CLT.`,
+    });
   }
 
   // ---------- Salário-família ----------
@@ -415,7 +506,8 @@ export function calcularRescisao(e: EntradaRescisao): ResultadoRescisao {
   const aliquotaFgts = e.categoria === "aprendiz" ? 0.02 : 0.08;
   const baseFgts = saldo + valorAvisoIndenizado + total13;
   const depositoRescisao = r2(baseFgts * aliquotaFgts);
-  const baseMulta = r2((e.saldoFgtsRescisorio ?? 0) + depositoRescisao);
+  const fgtsAtrasado = r2((rem * mesesSemRegistro + decimoAnterior) * aliquotaFgts);
+  const baseMulta = r2((e.saldoFgtsRescisorio ?? 0) + depositoRescisao + fgtsAtrasado);
   let percentualMulta = R.multaFgts;
   if (e.categoria === "domestico") percentualMulta = 0;
   const multa = r2(baseMulta * percentualMulta);
@@ -444,7 +536,7 @@ export function calcularRescisao(e: EntradaRescisao): ResultadoRescisao {
   // ---------- Estabilidades ----------
   let indenizacaoEstabilidade = 0;
   const dispensaPelaEmpresa = ["sem_justa_causa", "acordo", "antecipacao_empregador", "termino_contrato_prazo"].includes(modalidade);
-  for (const est of e.estabilidades ?? []) {
+  for (const est of [...(e.estabilidades ?? []), ...estabilidadesCct]) {
     const ate = parse(est.ate);
     if (ate <= afast) continue;
     const meses = diasEntre(afast, ate) / 30;
@@ -456,10 +548,10 @@ export function calcularRescisao(e: EntradaRescisao): ResultadoRescisao {
       indenizacaoEstabilidade += valor;
       alertas.push({
         nivel: "critico",
-        mensagem: `Empregado com estabilidade (${est.tipo.replace(/_/g, " ")}) até ${est.ate}. Dispensar agora pode gerar reintegração ou indenização estimada de ${brl(valor)} (${meses.toFixed(1)} meses de salário com reflexos e FGTS).`,
+        mensagem: `Empregado com estabilidade (${est.descricao ?? est.tipo.replace(/_/g, " ")}) até ${est.ate}. Dispensar agora pode gerar reintegração ou indenização estimada de ${brl(valor)} (${meses.toFixed(1)} meses de salário com reflexos e FGTS).`,
       });
     } else {
-      alertas.push({ nivel: "info", mensagem: `Estabilidade (${est.tipo.replace(/_/g, " ")}) até ${est.ate} não impede esta modalidade, mas guarde provas e documentos.` });
+      alertas.push({ nivel: "info", mensagem: `Estabilidade (${est.descricao ?? est.tipo.replace(/_/g, " ")}) até ${est.ate} não impede esta modalidade, mas guarde provas e documentos.` });
     }
   }
 
@@ -470,7 +562,15 @@ export function calcularRescisao(e: EntradaRescisao): ResultadoRescisao {
   const aliquotaPatronal =
     regime === "lucro_presumido_real" ? 0.2 + rat + terceiros : regime === "simples_anexo_iv" ? 0.2 + rat : regime === "domestico" ? 0.088 : 0;
   const inssPatronal = r2((saldo + total13) * aliquotaPatronal);
-  const custoTotal = r2(proventos + depositoRescisao + multa + inssPatronal);
+  let inssAtrasado = 0;
+  let multaAdministrativa = 0;
+  if (inicioReal) {
+    const baseAtraso = rem * mesesSemRegistro + decimoAnterior;
+    inssAtrasado = r2(baseAtraso * aliquotaPatronal + calcularInss(rem) * mesesSemRegistro);
+    multaAdministrativa = e.porteEmpresa === "me_epp" ? 800 : 3000;
+  }
+  const passivoSemRegistro = r2(fgtsAtrasado + inssAtrasado);
+  const custoTotal = r2(proventos + depositoRescisao + multa + inssPatronal + passivoSemRegistro);
 
   // ---------- Alertas gerais ----------
   if (modalidade === "justa_causa")
@@ -504,11 +604,22 @@ export function calcularRescisao(e: EntradaRescisao): ResultadoRescisao {
       multaFgts: multa,
       inssPatronal,
       indenizacaoEstabilidade: r2(indenizacaoEstabilidade),
+      passivoSemRegistro,
       total: custoTotal,
     },
-    prazoPagamento: iso(addDias(afast, 10)),
+    prazoPagamento: iso(prazoPagamento(afast, e.aviso === "trabalhado" && !!cct?.pagamentoPrimeiroDiaUtil)),
+    semRegistro: inicioReal ? { meses: mesesSemRegistro, fgtsAtrasado, inssAtrasado, multaAdministrativa } : undefined,
+    convencao: cct ? { id: cct.id, nome: cct.nome, fonte: cct.fonte } : undefined,
     alertas,
   };
+}
+
+/** Prazo de pagamento: 10 dias (art. 477, §6º) ou 1º dia útil após o término, se a convenção exigir. */
+function prazoPagamento(afast: Date, primeiroDiaUtil: boolean): Date {
+  if (!primeiroDiaUtil) return addDias(afast, 10);
+  let d = addDias(afast, 1);
+  while (d.getUTCDay() === 0 || d.getUTCDay() === 6) d = addDias(d, 1);
+  return d;
 }
 
 /** Roda o mesmo empregado em várias modalidades para comparação. */
